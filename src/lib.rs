@@ -1,0 +1,1 @@
+//! KelolaKelas Academic Rust workspace.
