@@ -1,0 +1,200 @@
+mod catalog_store;
+mod config_store;
+mod http;
+mod query;
+mod routes;
+mod rpc;
+
+use std::{env, future::IntoFuture, process::ExitCode, sync::Arc, time::Duration};
+
+use serde_json::json;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, oneshot},
+};
+use url::Url;
+
+use crate::{
+    http::{log_error, log_info},
+    routes::{App, router},
+    rpc::{TenantRpc, lazy_channel},
+};
+
+fn env_value(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|value| !value.is_empty())
+}
+
+fn number(key: &str, fallback: i64) -> Result<i64, String> {
+    env_value(key).map_or(Ok(fallback), |value| {
+        value
+            .parse::<i64>()
+            .map(|value| if value > 0 { value } else { fallback })
+            .map_err(|_| format!("invalid {key}"))
+    })
+}
+
+fn milliseconds(key: &str, fallback: i64) -> Result<Duration, String> {
+    Ok(Duration::from_millis(number(key, fallback)? as u64))
+}
+
+fn seconds(key: &str, fallback: i64) -> Result<Duration, String> {
+    let value = number(key, fallback)?;
+    if value > i64::MAX / 1_000_000_000 {
+        return Err(format!("{key} exceeds the supported duration"));
+    }
+    Ok(Duration::from_secs(value as u64))
+}
+
+fn database_options() -> Result<PgConnectOptions, String> {
+    let url = env_value("DATABASE_URL");
+    let mut options = match url.as_deref() {
+        Some(raw) => {
+            let url = Url::parse(raw).map_err(|_| "invalid DATABASE_URL")?;
+            if !matches!(url.scheme(), "postgres" | "postgresql")
+                || url.host_str().is_none()
+                || url.path().is_empty()
+            {
+                return Err("DATABASE_URL must be a PostgreSQL URL with host and database".into());
+            }
+            raw.parse().map_err(|_| "invalid DATABASE_URL settings")?
+        }
+        None => PgConnectOptions::new()
+            .host("localhost")
+            .port(5432)
+            .username("postgres")
+            .password("postgres")
+            .database("kelolakelas_academic"),
+    };
+    let ssl_mode = env_value("DB_SSLMODE").or_else(|| {
+        url.as_deref().and_then(|raw| {
+            Url::parse(raw)
+                .ok()?
+                .query_pairs()
+                .find_map(|(k, v)| (k == "sslmode").then(|| v.into_owned()))
+        })
+    });
+    options = options.ssl_mode(
+        ssl_mode
+            .as_deref()
+            .unwrap_or("disable")
+            .parse::<PgSslMode>()
+            .map_err(|_| "invalid DB_SSLMODE")?,
+    );
+    if let Some(host) = env_value("DB_HOST") {
+        options = options.host(&host);
+    }
+    if let Some(port) = env_value("DB_PORT") {
+        options = options.port(port.parse().map_err(|_| "invalid DB_PORT")?);
+    }
+    if let Some(user) = env_value("DB_USER") {
+        options = options.username(&user);
+    }
+    if let Some(password) = env_value("DB_PASSWORD") {
+        options = options.password(&password);
+    }
+    if let Some(database) = env_value("DB_NAME") {
+        options = options.database(&database);
+    }
+    // Do not silently drop a requirement that the current Postgres driver cannot enforce.
+    let binding = env_value("DB_CHANNEL_BINDING").or_else(|| {
+        url.as_deref().and_then(|raw| {
+            Url::parse(raw)
+                .ok()?
+                .query_pairs()
+                .find_map(|(k, v)| (k == "channel_binding").then(|| v.into_owned()))
+        })
+    });
+    if binding
+        .as_deref()
+        .is_some_and(|value| !matches!(value, "disable" | "prefer"))
+    {
+        return Err("DB_CHANNEL_BINDING is unsupported for this local read-only service".into());
+    }
+    Ok(options.options([("timezone", "UTC"), ("default_transaction_read_only", "on")]))
+}
+
+async fn run() -> Result<(), String> {
+    if env::args_os().len() != 1 {
+        return Err("academic-server accepts configuration by environment only".into());
+    }
+    let jwt = env_value("JWT_SECRET")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("JWT_SECRET is required")?;
+    env_value("INTERNAL_SERVICE_CREDENTIAL")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("INTERNAL_SERVICE_CREDENTIAL is required")?;
+    let port = env_value("PORT")
+        .unwrap_or_else(|| "8081".into())
+        .parse::<u16>()
+        .map_err(|_| "invalid PORT")?;
+    let channel =
+        lazy_channel(&env_value("IDENTITY_GRPC_HOST").unwrap_or_else(|| "localhost:50051".into()))?;
+    let policy_timeout = milliseconds("CATALOG_POLICY_TIMEOUT_MS", 2000)?;
+    let permission_timeout = milliseconds("IDENTITY_PERMISSION_TIMEOUT_MS", 3000)?;
+    let tenant_timeout = milliseconds("CATALOG_TENANT_INFO_TIMEOUT_MS", 2000)?;
+    let snapshot_ttl = Duration::from_secs(
+        (number("CATALOG_TENANT_INFO_TTL_MINUTES", 5)? as u64)
+            .checked_mul(60)
+            .filter(|ttl| *ttl <= i64::MAX as u64 / 1_000_000_000)
+            .ok_or("invalid catalog snapshot TTL")?,
+    );
+    let policy_ttl = seconds("CATALOG_POLICY_CACHE_TTL_SECONDS", 15)?;
+    let shutdown_timeout = seconds("SERVER_SHUTDOWN_TIMEOUT_SECONDS", 45)?;
+    let db = PgPoolOptions::new()
+        .max_connections(100)
+        .acquire_timeout(Duration::from_secs(5))
+        .max_lifetime(Duration::from_secs(3600))
+        .connect_with(database_options()?)
+        .await
+        .map_err(|_| "failed to connect to academic database")?;
+    let app = App {
+        db,
+        identity: channel.clone(),
+        permissions: TenantRpc::new(channel.clone(), permission_timeout),
+        policy: TenantRpc::new(channel.clone(), policy_timeout),
+        tenants: TenantRpc::new(channel, tenant_timeout),
+        jwt: Arc::from(jwt),
+        snapshot_ttl,
+        policy_ttl,
+        ready_timeout: policy_timeout.min(Duration::from_secs(1)),
+        gate: Arc::new(Mutex::default()),
+    };
+    let listener = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|err| err.to_string())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|err| err.to_string())?;
+    let (stop, drain) = oneshot::channel();
+    let service = axum::serve(listener, router(app))
+        .with_graceful_shutdown(async {
+            let _ = drain.await;
+        })
+        .into_future();
+    tokio::pin!(service);
+    log_info(&json!({"msg": "academic HTTP server listening", "port": port}));
+    tokio::select! {
+        ended = &mut service => return ended.map_err(|err| err.to_string()),
+        _ = term.recv() => {},
+        _ = interrupt.recv() => {},
+    }
+    let _ = stop.send(());
+    log_info(&json!({"msg": "Shutdown signal received, draining HTTP"}));
+    match tokio::time::timeout(shutdown_timeout, service).await {
+        Ok(result) => result.map_err(|err| err.to_string()),
+        Err(_) => Err("academic HTTP shutdown deadline exceeded".into()),
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            log_error(&json!({"msg": "academic server stopped", "error": error}));
+            ExitCode::FAILURE
+        }
+    }
+}
