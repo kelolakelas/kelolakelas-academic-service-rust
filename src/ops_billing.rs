@@ -1,0 +1,173 @@
+//! Internal billing lookup for the private-request chat projection
+//! (Go `pkg/privatechat.Client.Invoice`). Plain HTTP/1 only: the service carries
+//! no TLS stack, so an `https://` billing URL fails closed as unavailable.
+
+use std::time::Duration;
+
+use axum::body::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::TokioExecutor,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
+
+pub const TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_BODY: usize = 65_536;
+
+#[derive(Serialize)]
+pub struct InvoiceScope {
+    pub transaction_id: Uuid,
+    pub enrollment_id: Uuid,
+    pub tenant_id: Uuid,
+    pub parent_id: Uuid,
+    pub student_id: Uuid,
+}
+
+pub struct Invoice {
+    pub id: Uuid,
+    pub status: String,
+    pub checkout_session_url: String,
+    /// Parsed instant plus the RFC 3339 text Go re-encodes it as.
+    pub expires_at: Option<(OffsetDateTime, String)>,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Missing,
+    Unavailable,
+}
+
+#[derive(Deserialize)]
+struct RawInvoice {
+    id: Uuid,
+    enrollment_id: Uuid,
+    tenant_id: Uuid,
+    parent_id: Uuid,
+    student_id: Uuid,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    checkout_session_url: String,
+    #[serde(default)]
+    invoice_expires_at: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Billing {
+    url: String,
+    credential: String,
+    client: Client<HttpConnector, Full<Bytes>>,
+}
+
+impl Billing {
+    pub fn new(url: &str, credential: &str) -> Self {
+        Self {
+            url: url.trim_end_matches('/').to_owned(),
+            credential: credential.to_owned(),
+            client: Client::builder(TokioExecutor::new()).build_http(),
+        }
+    }
+
+    pub async fn invoice(&self, scope: &InvoiceScope) -> Result<Invoice, Error> {
+        if self.credential.trim().is_empty() {
+            return Err(Error::Unavailable);
+        }
+        let data = tokio::time::timeout(TIMEOUT, self.post(scope))
+            .await
+            .map_err(|_| Error::Unavailable)??;
+        let raw: RawInvoice = serde_json::from_value(data).map_err(|_| Error::Unavailable)?;
+        if raw.id != scope.transaction_id
+            || raw.enrollment_id != scope.enrollment_id
+            || raw.tenant_id != scope.tenant_id
+            || raw.parent_id != scope.parent_id
+            || raw.student_id != scope.student_id
+        {
+            return Err(Error::Unavailable);
+        }
+        let expires_at = match raw.invoice_expires_at {
+            None => None,
+            Some(text) => {
+                let at = OffsetDateTime::parse(&text, &Rfc3339).map_err(|_| Error::Unavailable)?;
+                Some((at, go_rfc3339_nano(at)))
+            }
+        };
+        Ok(Invoice {
+            id: raw.id,
+            status: raw.status,
+            checkout_session_url: raw.checkout_session_url,
+            expires_at,
+        })
+    }
+
+    async fn post(&self, scope: &InvoiceScope) -> Result<Value, Error> {
+        let body = serde_json::to_vec(scope).map_err(|_| Error::Unavailable)?;
+        let request = axum::http::Request::post(format!(
+            "{}/internal/billing/private-request-invoice",
+            self.url
+        ))
+        .header("content-type", "application/json")
+        .header("x-internal-service-credential", &self.credential)
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|_| Error::Unavailable)?;
+        let response = self
+            .client
+            .request(request)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let status = response.status().as_u16();
+        if status == 404 {
+            return Err(Error::Missing);
+        }
+        if status != 200 && status != 201 {
+            return Err(Error::Unavailable);
+        }
+        // Go reads through a 64 KiB LimitReader; a longer body fails to decode.
+        let bytes = Limited::new(response.into_body(), MAX_BODY)
+            .collect()
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .to_bytes();
+        let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+        if envelope.get("status").and_then(Value::as_str) != Some("success") {
+            return Err(Error::Unavailable);
+        }
+        match envelope.get("data") {
+            None | Some(Value::Null) => Err(Error::Unavailable),
+            Some(data) => Ok(data.clone()),
+        }
+    }
+}
+
+/// Go `time.Time` JSON encoding (RFC 3339 with trailing fractional zeros trimmed),
+/// preserving the offset the billing service sent.
+fn go_rfc3339_nano(at: OffsetDateTime) -> String {
+    let base = at
+        .replace_nanosecond(0)
+        .ok()
+        .and_then(|t| t.format(&Rfc3339).ok())
+        .unwrap_or_default();
+    if at.nanosecond() == 0 {
+        return base;
+    }
+    let fraction = format!("{:09}", at.nanosecond());
+    let fraction = fraction.trim_end_matches('0');
+    let split = base.len() - if base.ends_with('Z') { 1 } else { 6 };
+    format!("{}.{fraction}{}", &base[..split], &base[split..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_matches_go_encoding() {
+        let at = OffsetDateTime::parse("2099-01-01T16:59:59.120Z", &Rfc3339).unwrap();
+        assert_eq!(go_rfc3339_nano(at), "2099-01-01T16:59:59.12Z");
+        let at = OffsetDateTime::parse("2099-01-01T23:59:59+07:00", &Rfc3339).unwrap();
+        assert_eq!(go_rfc3339_nano(at), "2099-01-01T23:59:59+07:00");
+    }
+}

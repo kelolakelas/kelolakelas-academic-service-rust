@@ -26,3 +26,8 @@ ring = "0.17"
 base64 = "0.22"
 url = "2"
 getrandom = "0.4"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

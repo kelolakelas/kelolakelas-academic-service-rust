@@ -22,6 +22,7 @@ pub struct RequestId(pub String);
 /// Authenticated caller extracted from a validated bearer token.
 #[derive(Clone, Debug, Default)]
 pub struct Actor {
+    pub user_id: String,
     pub tenant_id: String,
     pub role_id: String,
     pub member_id: String,
@@ -191,6 +192,7 @@ fn parse_token(token: &str, secret: &[u8]) -> Option<Actor> {
         return None;
     }
     Some(Actor {
+        user_id: claims.user_id,
         tenant_id: claims.tenant_id,
         role_id: claims.role_id,
         member_id: claims.member_id,
