@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 5 ] || [ "$1" != '--abi' ] || [ "$2" != 'kelolakelas.local-fixture/v1' ] || [ "$3" != 'leaf-inputs' ] || [ "$4" != '--issue' ] || [ "$5" != '258' ]; then
+    printf '%s\n' 'unsupported launcher arguments' >&2
+    exit 2
+fi
+
+printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-258","binary":"academic-server","contracts":["gateway.http.get.4360afe50f049b40","gateway.http.get.f7185e7ac3ffc826","gateway.http.get.a31c3673f1218c7d","gateway.http.get.a083f1828aa34c0d","gateway.http.get.2e18015c2b219e46","gateway.http.get.86868ca80ce6de5b","gateway.http.get.dacb79e6e63dca69","gateway.http.get.7b86493bb349af0d"]}'
