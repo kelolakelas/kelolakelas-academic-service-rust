@@ -21,6 +21,11 @@ impl Params {
         self.0.get(key).map(String::as_str).unwrap_or_default()
     }
 
+    /// Whether the key is present at all (Gin `GetQuery`), even with an empty value.
+    pub fn contains(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
     fn optional<T: std::str::FromStr>(
         &self,
         key: &str,

@@ -1,9 +1,23 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -ne 5 ] || [ "$1" != '--abi' ] || [ "$2" != 'kelolakelas.local-fixture/v1' ] || [ "$3" != 'leaf-inputs' ] || [ "$4" != '--issue' ] || [ "$5" != '258' ]; then
+unsupported() {
     printf '%s\n' 'unsupported launcher arguments' >&2
     exit 2
+}
+
+if [ "$#" -ne 5 ] || [ "$1" != '--abi' ] || [ "$2" != 'kelolakelas.local-fixture/v1' ] || [ "$3" != 'leaf-inputs' ] || [ "$4" != '--issue' ]; then
+    unsupported
 fi
 
-printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-258","binary":"academic-server","contracts":["gateway.http.get.4360afe50f049b40","gateway.http.get.f7185e7ac3ffc826","gateway.http.get.a31c3673f1218c7d","gateway.http.get.a083f1828aa34c0d","gateway.http.get.2e18015c2b219e46","gateway.http.get.86868ca80ce6de5b","gateway.http.get.dacb79e6e63dca69","gateway.http.get.7b86493bb349af0d"]}'
+case "$5" in
+    258)
+        printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-258","binary":"academic-server","contracts":["gateway.http.get.4360afe50f049b40","gateway.http.get.f7185e7ac3ffc826","gateway.http.get.a31c3673f1218c7d","gateway.http.get.a083f1828aa34c0d","gateway.http.get.2e18015c2b219e46","gateway.http.get.86868ca80ce6de5b","gateway.http.get.dacb79e6e63dca69","gateway.http.get.7b86493bb349af0d"]}'
+        ;;
+    259)
+        printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-259","binary":"academic-server","contracts":["gateway.http.get.07c86707fed67ae0","gateway.http.get.b8747518c0e3b9bb","gateway.http.get.d72518e44d146cec","gateway.http.get.7f76d514070dc8b7","gateway.http.get.af647ccc5d578262","gateway.http.get.dbddeb49c6f4c6c0","gateway.http.get.43e9300c31e4fb4e","gateway.http.get.f8777e9498111d60","gateway.http.get.670e24f81fd91efe","gateway.http.get.39412cf524098496","gateway.http.get.af788615edbb778d","gateway.http.get.a3ea365f101fd000","gateway.http.get.a7685ec6ded54553","academic.internal.private-request-chat.event","academic.internal.private-request-chat.deliveries","academic.internal.chat-context.schedule-request","academic.internal.chat-context.report"]}'
+        ;;
+    *)
+        unsupported
+        ;;
+esac

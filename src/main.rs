@@ -1,6 +1,9 @@
 mod catalog_store;
 mod config_store;
 mod http;
+mod ops_billing;
+mod ops_routes;
+mod ops_store;
 mod query;
 mod routes;
 mod rpc;
@@ -121,9 +124,12 @@ async fn run() -> Result<(), String> {
     let jwt = env_value("JWT_SECRET")
         .filter(|value| !value.trim().is_empty())
         .ok_or("JWT_SECRET is required")?;
-    env_value("INTERNAL_SERVICE_CREDENTIAL")
+    let internal_credential = env_value("INTERNAL_SERVICE_CREDENTIAL")
         .filter(|value| !value.trim().is_empty())
         .ok_or("INTERNAL_SERVICE_CREDENTIAL is required")?;
+    // Go `strings.TrimRight(cfg.BillingServiceURL, "/")`; unset means every invoice
+    // lookup fails closed as unavailable, matching a Go client with an empty base URL.
+    let billing_url = env_value("BILLING_SERVICE_URL").unwrap_or_default();
     let port = env_value("PORT")
         .unwrap_or_else(|| "8081".into())
         .parse::<u16>()
@@ -159,6 +165,8 @@ async fn run() -> Result<(), String> {
         policy_ttl,
         ready_timeout: policy_timeout.min(Duration::from_secs(1)),
         gate: Arc::new(Mutex::default()),
+        billing: ops_billing::Billing::new(&billing_url, &internal_credential),
+        internal_credential: Arc::from(internal_credential),
     };
     let listener = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
         .await

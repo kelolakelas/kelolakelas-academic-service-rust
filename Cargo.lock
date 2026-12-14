@@ -783,6 +783,8 @@ dependencies = [
  "axum",
  "base64",
  "getrandom 0.4.4",
+ "http-body-util",
+ "hyper-util",
  "prost",
  "prost-types",
  "ring",
@@ -794,6 +796,7 @@ dependencies = [
  "tonic",
  "tonic-health",
  "tonic-prost",
+ "tower",
  "url",
  "uuid",
 ]

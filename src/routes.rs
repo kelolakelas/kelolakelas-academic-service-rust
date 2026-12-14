@@ -41,6 +41,8 @@ pub struct App {
     pub policy_ttl: Duration,
     pub ready_timeout: Duration,
     pub gate: Arc<Mutex<Gate>>,
+    pub internal_credential: Arc<str>,
+    pub billing: crate::ops_billing::Billing,
 }
 
 #[derive(Default)]
@@ -457,6 +459,7 @@ pub fn router(app: App) -> Router {
             "/api/v1/classes/{id}/schedules",
             on(MethodFilter::GET, saved_config).layer(Extension(IncludeSchedules(true))),
         )
+        .merge(crate::ops_routes::router())
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(middleware::from_fn(http::request_log))
