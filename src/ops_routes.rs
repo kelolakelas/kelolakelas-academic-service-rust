@@ -1481,9 +1481,17 @@ mod tests {
     }
 
     async fn get(path: &str, credential: Option<&str>) -> (StatusCode, Option<String>, Value) {
+        request(axum::http::Method::GET, path, credential).await
+    }
+
+    async fn request(
+        method: axum::http::Method,
+        path: &str,
+        credential: Option<&str>,
+    ) -> (StatusCode, Option<String>, Value) {
         use http_body_util::BodyExt;
         use tower::ServiceExt;
-        let mut request = axum::http::Request::get(path);
+        let mut request = axum::http::Request::builder().method(method).uri(path);
         if let Some(credential) = credential {
             request = request.header("X-Internal-Service-Credential", credential);
         }
@@ -1509,6 +1517,60 @@ mod tests {
         "/internal/chat-context/schedule-requests/6ba7b810-9dad-11d1-80b4-00c04fd430c8",
         "/internal/chat-context/reports/6ba7b810-9dad-11d1-80b4-00c04fd430c8",
     ];
+
+    #[tokio::test]
+    async fn read_listener_is_live_but_exposes_no_business_writes() {
+        let (status, _, body) = get("/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "healthy");
+
+        use axum::http::Method;
+        for (method, path) in [
+            (Method::POST, "/api/v1/classes"),
+            (Method::POST, "/api/v1/reports"),
+            (
+                Method::PATCH,
+                "/api/v1/classes/6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+            ),
+            (
+                Method::DELETE,
+                "/api/v1/classes/6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+            ),
+            (Method::POST, INTERNAL[1]),
+        ] {
+            let (status, _, body) = request(method, path, Some(CREDENTIAL)).await;
+            assert_eq!(
+                (status, body),
+                (StatusCode::NOT_FOUND, json!("404 page not found")),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_reads_hide_data_when_policy_is_unavailable() {
+        for (path, message) in [
+            (
+                "/api/v1/catalog/classes",
+                "Public catalog policy unavailable",
+            ),
+            (
+                "/api/v1/catalog/classes/6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+                "Public catalog policy unavailable",
+            ),
+            (
+                "/api/v1/catalog/classes/6ba7b810-9dad-11d1-80b4-00c04fd430c8/reviews",
+                "Class not available",
+            ),
+        ] {
+            let (status, _, body) = get(path, None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(
+                body,
+                json!({"status": "error", "message": message, "data": null})
+            );
+        }
+    }
 
     #[tokio::test]
     async fn internal_routes_reject_missing_and_wrong_credentials() {
