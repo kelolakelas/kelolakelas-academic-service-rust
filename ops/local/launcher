@@ -6,9 +6,16 @@ unsupported() {
     exit 2
 }
 
-if [ "$#" -ne 5 ] || [ "$1" != '--abi' ] || [ "$2" != 'kelolakelas.local-fixture/v1' ] || [ "$3" != 'leaf-inputs' ] || [ "$4" != '--issue' ]; then
+if [ "$#" -ne 5 ] || [ "$1" != '--abi' ] || [ "$2" != 'kelolakelas.local-fixture/v1' ] || [ "$4" != '--issue' ]; then
     unsupported
 fi
+
+if [ "$3" = 'integration-inputs' ] && [ "$5" = '239' ]; then
+    printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-239","binary":"academic-server","contracts":["academic.integration.rollback.catalog-public","academic.integration.rollback.class-config","academic.integration.rollback.operational","academic.integration.rollback.internal","academic.integration.isolated-read-profile","academic.integration.coverage-audit","academic.integration.performance-record","academic.integration.browser-smoke","academic.integration.catalog-stale-snapshot"]}'
+    exit 0
+fi
+
+[ "$3" = 'leaf-inputs' ] || unsupported
 
 case "$5" in
     258)
