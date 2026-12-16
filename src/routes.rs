@@ -32,6 +32,10 @@ use crate::{
 #[derive(Clone)]
 pub struct App {
     pub db: PgPool,
+    /// Read-write pool for the KEL-262 write routes only.
+    pub writer: PgPool,
+    /// `TenantService/ValidateTenantStatus` for category and class creation.
+    pub tenant_status: TenantRpc,
     pub identity: Channel,
     pub permissions: TenantRpc,
     pub policy: TenantRpc,
@@ -460,6 +464,7 @@ pub fn router(app: App) -> Router {
             on(MethodFilter::GET, saved_config).layer(Extension(IncludeSchedules(true))),
         )
         .merge(crate::ops_routes::router())
+        .merge(crate::writes::router())
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(middleware::from_fn(http::request_log))
