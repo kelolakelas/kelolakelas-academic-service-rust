@@ -40,7 +40,7 @@ fn err(code: u16, message: &str) -> Response {
     )
 }
 
-fn internal(operation: &str, error: &dyn std::fmt::Display) {
+pub(crate) fn internal(operation: &str, error: &dyn std::fmt::Display) {
     log_error(
         &json!({"msg": "internal handler error", "operation": operation, "error": error.to_string()}),
     );
@@ -66,7 +66,7 @@ pub fn go_uuid(value: &str) -> Option<Uuid> {
     Uuid::try_parse(body).ok()
 }
 
-fn non_nil(value: &str) -> Option<Uuid> {
+pub(crate) fn non_nil(value: &str) -> Option<Uuid> {
     go_uuid(value).filter(|id| !id.is_nil())
 }
 
@@ -104,18 +104,29 @@ fn go_atoi(value: &str) -> Option<i64> {
 
 /// The route's permission middleware; `None` means the middleware passed.
 #[derive(Clone, Copy)]
-enum Guard {
+pub(crate) enum Guard {
     UnlessParent(&'static str),
     TenantResource(&'static str),
+    /// Go `RequirePermission`: a parent token is denied before the RPC.
+    Require(&'static str),
 }
 
-async fn permission(
+pub(crate) async fn permission(
     app: &App,
     actor: &Actor,
     request: &RequestId,
     guard: Guard,
 ) -> Option<Response> {
     let name = match guard {
+        Guard::Require(name) => {
+            if actor.is_parent {
+                log_warn(
+                    &json!({"msg": "permission check failed", "request_id": request.0, "status": 403}),
+                );
+                return Some(error_response(StatusCode::FORBIDDEN, "Permission denied"));
+            }
+            name
+        }
         Guard::UnlessParent(name) => {
             if actor.is_parent {
                 return None;
@@ -165,7 +176,7 @@ async fn permission(
 }
 
 /// Authentication followed by the route's permission middleware.
-async fn guard(
+pub(crate) async fn guard(
     app: &App,
     headers: &HeaderMap,
     request: &RequestId,
@@ -179,7 +190,7 @@ async fn guard(
 }
 
 /// `authenticatedUserID`.
-fn user(actor: &Actor) -> Option<Uuid> {
+pub(crate) fn user(actor: &Actor) -> Option<Uuid> {
     non_nil(&actor.user_id)
 }
 
@@ -193,7 +204,7 @@ fn user_scope(actor: &Actor) -> Option<Scope> {
 }
 
 /// `tenantIDFromContext` + `writeTenantError`.
-fn tenant_context(actor: &Actor) -> Result<Uuid, Response> {
+pub(crate) fn tenant_context(actor: &Actor) -> Result<Uuid, Response> {
     if actor.tenant_id.is_empty() {
         return Err(err(403, "Tenant context is required for this operation"));
     }
@@ -1465,7 +1476,9 @@ mod tests {
         let rpc =
             || crate::rpc::TenantRpc::new(channel.clone(), std::time::Duration::from_millis(200));
         App {
+            writer: db.clone(),
             db,
+            tenant_status: rpc(),
             identity: channel.clone(),
             permissions: rpc(),
             policy: rpc(),
@@ -1519,23 +1532,16 @@ mod tests {
     ];
 
     #[tokio::test]
-    async fn read_listener_is_live_but_exposes_no_business_writes() {
+    async fn read_listener_is_live_but_exposes_no_out_of_scope_writes() {
         let (status, _, body) = get("/health", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["status"], "healthy");
 
+        // KEL-262 owns the category/class/schedule/student writes; everything else stays absent.
         use axum::http::Method;
         for (method, path) in [
-            (Method::POST, "/api/v1/classes"),
             (Method::POST, "/api/v1/reports"),
-            (
-                Method::PATCH,
-                "/api/v1/classes/6ba7b810-9dad-11d1-80b4-00c04fd430c8",
-            ),
-            (
-                Method::DELETE,
-                "/api/v1/classes/6ba7b810-9dad-11d1-80b4-00c04fd430c8",
-            ),
+            (Method::POST, "/api/v1/enrollments"),
             (Method::POST, INTERNAL[1]),
         ] {
             let (status, _, body) = request(method, path, Some(CREDENTIAL)).await;

@@ -16,6 +16,8 @@ use tonic_prost::ProstCodec;
 const CHECK_PERMISSION: &str = "/tenant.PermissionService/CheckPermission";
 const CATALOG_POLICY: &str = "/tenant.CatalogPolicyService/GetPublicCatalogPolicy";
 const TENANT_PUBLIC_INFO: &str = "/tenant.TenantService/GetTenantPublicInfo";
+const VALIDATE_TENANT_STATUS: &str = "/tenant.TenantService/ValidateTenantStatus";
+const CHECK_ACTIVE_MEMBER: &str = "/tenant.MembershipService/CheckActiveMembership";
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct TenantPublicInfoRequest {
@@ -45,6 +47,20 @@ pub struct TenantPublicInfo {
 pub struct TenantPublicInfoResponse {
     #[prost(message, repeated, tag = "1")]
     pub tenants: Vec<TenantPublicInfo>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ValidateTenantRequest {
+    #[prost(string, tag = "1")]
+    pub tenant_id: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ValidateTenantResponse {
+    #[prost(bool, tag = "1")]
+    pub is_active: bool,
+    #[prost(string, tag = "2")]
+    pub message: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,6 +216,39 @@ impl TenantRpc {
             .into_iter()
             .map(|tenant| (tenant.tenant_id.clone(), tenant))
             .collect())
+    }
+
+    /// Go `membershipClient.CheckActiveMember` (`active` must be a bool).
+    pub async fn check_active_member(
+        &self,
+        tenant_id: &str,
+        member_id: &str,
+        request_id: Option<&str>,
+    ) -> Result<bool, CallError> {
+        let request = struct_of(&[("tenant_id", tenant_id), ("member_id", member_id)]);
+        let response: Struct = self.unary(CHECK_ACTIVE_MEMBER, request, request_id).await?;
+        match response.fields.get("active").and_then(|v| v.kind.as_ref()) {
+            Some(Kind::BoolValue(active)) => Ok(*active),
+            _ => Err(CallError::Invalid),
+        }
+    }
+
+    /// Go `tenantClient.ValidateTenantStatus`: `(is_active, err)`.
+    pub async fn validate_tenant_status(
+        &self,
+        tenant_id: &str,
+        request_id: Option<&str>,
+    ) -> Result<bool, CallError> {
+        let response: ValidateTenantResponse = self
+            .unary(
+                VALIDATE_TENANT_STATUS,
+                ValidateTenantRequest {
+                    tenant_id: tenant_id.to_string(),
+                },
+                request_id,
+            )
+            .await?;
+        Ok(response.is_active)
     }
 }
 

@@ -1,5 +1,6 @@
 mod catalog_store;
 mod config_store;
+mod gojson;
 mod http;
 mod ops_billing;
 mod ops_routes;
@@ -7,6 +8,8 @@ mod ops_store;
 mod query;
 mod routes;
 mod rpc;
+mod schedule_writes;
+mod writes;
 
 use std::{env, future::IntoFuture, process::ExitCode, sync::Arc, time::Duration};
 
@@ -49,7 +52,7 @@ fn seconds(key: &str, fallback: i64) -> Result<Duration, String> {
     Ok(Duration::from_secs(value as u64))
 }
 
-fn database_options() -> Result<PgConnectOptions, String> {
+fn base_database_options() -> Result<PgConnectOptions, String> {
     let url = env_value("DATABASE_URL");
     let mut options = match url.as_deref() {
         Some(raw) => {
@@ -114,7 +117,12 @@ fn database_options() -> Result<PgConnectOptions, String> {
     {
         return Err("DB_CHANNEL_BINDING is unsupported for this local read-only service".into());
     }
-    Ok(options.options([("timezone", "UTC"), ("default_transaction_read_only", "on")]))
+    Ok(options.options([("timezone", "UTC")]))
+}
+
+/// Read pool: every existing GET keeps the database-enforced read-only default.
+fn database_options() -> Result<PgConnectOptions, String> {
+    Ok(base_database_options()?.options([("default_transaction_read_only", "on")]))
 }
 
 async fn run() -> Result<(), String> {
@@ -154,8 +162,17 @@ async fn run() -> Result<(), String> {
         .connect_with(database_options()?)
         .await
         .map_err(|_| "failed to connect to academic database")?;
+    // KEL-262 writes: a separate small pool without the read-only default.
+    let writer = PgPoolOptions::new()
+        .max_connections(25)
+        .acquire_timeout(Duration::from_secs(5))
+        .max_lifetime(Duration::from_secs(3600))
+        .connect_lazy_with(base_database_options()?);
+    let tenant_status = TenantRpc::new(channel.clone(), tenant_timeout);
     let app = App {
         db,
+        writer,
+        tenant_status,
         identity: channel.clone(),
         permissions: TenantRpc::new(channel.clone(), permission_timeout),
         policy: TenantRpc::new(channel.clone(), policy_timeout),
