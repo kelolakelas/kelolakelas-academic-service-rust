@@ -9,6 +9,7 @@ mod query;
 mod routes;
 mod rpc;
 mod schedule_writes;
+mod session_writes;
 mod writes;
 
 use std::{env, future::IntoFuture, process::ExitCode, sync::Arc, time::Duration};

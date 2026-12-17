@@ -71,7 +71,7 @@ pub(crate) fn non_nil(value: &str) -> Option<Uuid> {
 }
 
 /// Go `time.Parse("2006-01-02", v)`.
-fn go_date(value: &str) -> Option<(i32, u32, u32)> {
+pub(crate) fn go_date(value: &str) -> Option<(i32, u32, u32)> {
     let b = value.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
@@ -109,6 +109,9 @@ pub(crate) enum Guard {
     TenantResource(&'static str),
     /// Go `RequirePermission`: a parent token is denied before the RPC.
     Require(&'static str),
+    /// Go `RequirePermissionForTenantResourceDenyParent`: an unparseable tenant
+    /// passes (the handler answers 401), a parent token is denied before the RPC.
+    TenantResourceDenyParent(&'static str),
 }
 
 pub(crate) async fn permission(
@@ -136,6 +139,16 @@ pub(crate) async fn permission(
         Guard::TenantResource(name) => {
             if go_uuid(&actor.tenant_id).is_none() || actor.is_parent {
                 return None;
+            }
+            name
+        }
+        Guard::TenantResourceDenyParent(name) => {
+            go_uuid(&actor.tenant_id)?;
+            if actor.is_parent {
+                log_warn(
+                    &json!({"msg": "permission check failed", "request_id": request.0, "status": 403}),
+                );
+                return Some(error_response(StatusCode::FORBIDDEN, "Permission denied"));
             }
             name
         }
@@ -1537,10 +1550,14 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["status"], "healthy");
 
-        // KEL-262 owns the category/class/schedule/student writes; everything else stays absent.
+        // KEL-262 owns the category/class/schedule/student writes and KEL-264 the
+        // attendance/report/session writes; everything else stays absent.
         use axum::http::Method;
         for (method, path) in [
-            (Method::POST, "/api/v1/reports"),
+            (
+                Method::POST,
+                "/api/v1/schedule-requests/6ba7b810-9dad-11d1-80b4-00c04fd430c8/approve",
+            ),
             (Method::POST, "/api/v1/enrollments"),
             (Method::POST, INTERNAL[1]),
         ] {
