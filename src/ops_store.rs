@@ -122,7 +122,7 @@ fn session_base(a: &str) -> String {
 }
 
 /// `Preload("Class").Preload("Schedule").Preload("Enrollment")`.
-fn session(a: &str) -> String {
+pub fn session(a: &str) -> String {
     format!(
         "({} || {} || {} || {})",
         session_base(a),
@@ -144,7 +144,7 @@ fn session(a: &str) -> String {
     )
 }
 
-fn attendance(a: &str, with_session: bool) -> String {
+pub fn attendance(a: &str, with_session: bool) -> String {
     let base = format!(
         "jsonb_build_object('id', {a}.id, 'enrollment_id', {a}.enrollment_id, 'session_id', {a}.session_id, \
          'date', {}, 'status', {a}.status, 'created_at', {}, 'updated_at', {})",
@@ -166,7 +166,7 @@ fn attendance(a: &str, with_session: bool) -> String {
 }
 
 /// `Preload("Enrollment.Student", Select(id, first_name, last_name)).Preload("Enrollment.Class", Select(id, name))`.
-fn report(a: &str) -> String {
+pub fn report(a: &str) -> String {
     let nested = format!(
         "({} || {} || {})",
         enrollment("pe"),

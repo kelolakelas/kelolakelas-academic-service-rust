@@ -192,14 +192,26 @@ impl Obj {
         match parse_rfc3339(&text) {
             Some(at) => Some(at),
             None => {
-                d.save(format!(
-                    "parsing time {} as \"2006-01-02T15:04:05Z07:00\": cannot parse {} as \"2006\"",
-                    raw.get(),
-                    raw.get()
-                ));
+                // `Time.UnmarshalJSON` parses the literal between the quotes, escapes untouched.
+                let literal = &raw.get()[1..raw.get().len() - 1];
+                d.save(rfc3339_error(literal));
                 None
             }
         }
+    }
+
+    /// Go `float64` field: a JSON number that `strconv.ParseFloat` accepts.
+    pub fn float(&self, d: &mut Decoder, name: &str) -> Option<f64> {
+        let raw = self.value(name)?;
+        let parsed = if kind(raw.get()) == "number" {
+            raw.get().parse::<f64>().ok().filter(|n| n.is_finite())
+        } else {
+            None
+        };
+        if parsed.is_none() {
+            self.mismatch(d, name, raw, "float64");
+        }
+        parsed
     }
 
     /// `[]T` field: `None` when absent/null.
@@ -343,6 +355,212 @@ pub fn runes(value: &str) -> usize {
 /// Go `time.Parse(time.RFC3339, s)` for the request-supplied instants.
 pub fn parse_rfc3339(text: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(text, &Rfc3339).ok()
+}
+
+/// Go `time` package `quote` (used by `ParseError.Error`).
+fn time_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        if ch as u32 >= 0x80 || (ch as u32) < 0x20 {
+            let mut buf = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("\\x{byte:02x}"));
+            }
+        } else {
+            if ch == '"' || ch == '\\' {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    out
+}
+
+const RFC3339_LAYOUT: &str = "2006-01-02T15:04:05Z07:00";
+
+fn parse_error(value: &str, layout_elem: &str, value_elem: &str) -> String {
+    format!(
+        "parsing time {} as {}: cannot parse {} as {}",
+        time_quote(value),
+        time_quote(RFC3339_LAYOUT),
+        time_quote(value_elem),
+        time_quote(layout_elem)
+    )
+}
+
+fn range_error(value: &str, message: &str) -> String {
+    format!("parsing time {}{message}", time_quote(value))
+}
+
+/// Go `getnum`: one or two leading digits (`fixed` requires two).
+fn getnum(s: &[u8], fixed: bool) -> Option<(i32, usize)> {
+    let digit = |i: usize| s.get(i).is_some_and(u8::is_ascii_digit);
+    if !digit(0) {
+        return None;
+    }
+    if !digit(1) {
+        return if fixed {
+            None
+        } else {
+            Some((i32::from(s[0] - b'0'), 1))
+        };
+    }
+    Some((i32::from(s[0] - b'0') * 10 + i32::from(s[1] - b'0'), 2))
+}
+
+fn days_in(month: i32, year: i32) -> i32 {
+    match month {
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The error `Time.UnmarshalJSON` reports for a JSON string that is not strict RFC 3339:
+/// Go's layout walk of `time.Parse(RFC3339, ...)`, then the strict-only checks of
+/// `parseStrictRFC3339`.
+pub fn rfc3339_error(value: &str) -> String {
+    let b = value.as_bytes();
+    let mut rest: &[u8] = b;
+    let text = |s: &[u8]| String::from_utf8_lossy(s).into_owned();
+    let mut year = 0;
+    let mut month = 0;
+    let mut day = 0;
+    // (prefix, std)
+    let chunks = [
+        ("", "2006"),
+        ("-", "01"),
+        ("-", "02"),
+        ("T", "15"),
+        (":", "04"),
+        (":", "05"),
+        ("", "Z07:00"),
+    ];
+    for (prefix, std) in chunks {
+        if !rest.starts_with(prefix.as_bytes()) {
+            return parse_error(value, prefix, &text(rest));
+        }
+        rest = &rest[prefix.len()..];
+        let hold = rest;
+        let bad = || parse_error(value, std, &text(hold));
+        match std {
+            "2006" => {
+                if rest.len() < 4 || !rest[0].is_ascii_digit() {
+                    return bad();
+                }
+                let Ok(y) = std::str::from_utf8(&rest[..4])
+                    .unwrap_or("x")
+                    .parse::<i32>()
+                else {
+                    return bad();
+                };
+                year = y;
+                rest = &rest[4..];
+            }
+            "01" | "02" | "15" | "04" | "05" => {
+                let Some((n, used)) = getnum(rest, std != "15") else {
+                    return bad();
+                };
+                rest = &rest[used..];
+                let (name, ok) = match std {
+                    "01" => ("month", (1..=12).contains(&n)),
+                    "02" => ("day", n >= 0),
+                    "15" => ("hour", (0..24).contains(&n)),
+                    "04" => ("minute", (0..60).contains(&n)),
+                    _ => ("second", (0..60).contains(&n)),
+                };
+                if !ok {
+                    return range_error(value, &format!(": {name} out of range"));
+                }
+                match std {
+                    "01" => month = n,
+                    "02" => day = n,
+                    _ => {}
+                }
+                if std == "05"
+                    && rest.len() >= 2
+                    && matches!(rest[0], b'.' | b',')
+                    && rest[1].is_ascii_digit()
+                {
+                    let mut n = 2;
+                    while n < rest.len() && rest[n].is_ascii_digit() {
+                        n += 1;
+                    }
+                    rest = &rest[n..];
+                }
+            }
+            _ => {
+                if rest.first() == Some(&b'Z') {
+                    rest = &rest[1..];
+                } else {
+                    if rest.len() < 6 || rest[3] != b':' {
+                        return bad();
+                    }
+                    let (Some((hr, 2)), Some((mm, 2))) =
+                        (getnum(&rest[1..3], true), getnum(&rest[4..6], true))
+                    else {
+                        return bad();
+                    };
+                    if hr > 24 {
+                        return range_error(value, ": time zone offset hour out of range");
+                    }
+                    if mm > 60 {
+                        return range_error(value, ": time zone offset minute out of range");
+                    }
+                    if !matches!(rest[0], b'+' | b'-') {
+                        return bad();
+                    }
+                    rest = &rest[6..];
+                }
+            }
+        }
+    }
+    if !rest.is_empty() {
+        return range_error(value, &format!(": extra text: {}", time_quote(&text(rest))));
+    }
+    if day < 1 || day > days_in(month, year) {
+        return range_error(value, ": day out of range");
+    }
+    // Lenient Parse accepted it; parseStrictRFC3339's own checks.
+    let num2 = |s: &[u8]| -> i32 {
+        if s.len() >= 2 && s[0].is_ascii_digit() && s[1].is_ascii_digit() {
+            i32::from(s[0] - b'0') * 10 + i32::from(s[1] - b'0')
+        } else {
+            -1
+        }
+    };
+    let t = "2006-01-02T".len();
+    if b.get(t + 1) == Some(&b':') {
+        return parse_error(value, "15", &text(&b[t..t + 1]));
+    }
+    let secs = "2006-01-02T15:04:05".len();
+    if b.len() > secs && b[secs] == b',' {
+        return parse_error(value, ".", ",");
+    }
+    if b.last() != Some(&b'Z') {
+        let tz = &b[b.len().saturating_sub(6)..];
+        if num2(&b[b.len().saturating_sub(5)..]) >= 24 {
+            return format!(
+                "parsing time {} as {}: cannot parse {} as {}: timezone hour out of range",
+                time_quote(value),
+                time_quote(RFC3339_LAYOUT),
+                time_quote(&text(tz)),
+                time_quote("Z07:00")
+            );
+        }
+        if num2(&b[b.len().saturating_sub(2)..]) >= 60 {
+            return format!(
+                "parsing time {} as {}: cannot parse {} as {}: timezone minute out of range",
+                time_quote(value),
+                time_quote(RFC3339_LAYOUT),
+                time_quote(&text(tz)),
+                time_quote("Z07:00")
+            );
+        }
+    }
+    parse_error(value, RFC3339_LAYOUT, value)
 }
 
 /// Go `time.Time.MarshalJSON` (RFC3339Nano, `Z` for a zero offset).

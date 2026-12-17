@@ -27,6 +27,9 @@ case "$5" in
     262)
         printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-262","binary":"academic-server","contracts":["gateway.http.post.a083f1828aa34c0d","gateway.http.patch.db8f583478be2fd7","gateway.http.delete.db8f583478be2fd7","gateway.http.post.2e18015c2b219e46","gateway.http.post.6703a1807189026e","gateway.http.delete.86868ca80ce6de5b","gateway.http.patch.86868ca80ce6de5b","gateway.http.patch.4d197b2d64787aee","gateway.http.post.07c86707fed67ae0","gateway.http.patch.b8747518c0e3b9bb","gateway.http.delete.b8747518c0e3b9bb","gateway.http.post.7b86493bb349af0d","gateway.http.delete.d2d4f2e064c87217","gateway.http.put.6ba4d0a85262fb1e","gateway.http.put.0998751ed90ef7a5","gateway.http.patch.d3ab34279005cede","gateway.http.patch.919c4c688a1336e6","gateway.http.put.d3ab34279005cede","gateway.http.put.919c4c688a1336e6"]}'
         ;;
+    264)
+        printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-264","binary":"academic-server","contracts":["gateway.http.post.d72518e44d146cec","gateway.http.patch.7f76d514070dc8b7","gateway.http.post.af647ccc5d578262","gateway.http.patch.dbddeb49c6f4c6c0","gateway.http.delete.dbddeb49c6f4c6c0","gateway.http.delete.f8777e9498111d60","gateway.http.post.996131e8f7954191","gateway.http.post.65c3c3e487893f36","gateway.http.patch.ec8231e4860d87fd","gateway.http.patch.cde3c14e0ef9a80f","academic.direct.attendance.by-session","academic.direct.attendance.bulk"]}'
+        ;;
     *)
         unsupported
         ;;

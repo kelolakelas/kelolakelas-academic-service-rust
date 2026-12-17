@@ -1610,4 +1610,5 @@ pub fn router() -> axum::Router<App> {
             patch(update_student).delete(delete_student),
         )
         .merge(crate::schedule_writes::router())
+        .merge(crate::session_writes::router())
 }
