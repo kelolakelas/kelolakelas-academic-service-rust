@@ -465,6 +465,8 @@ pub fn router(app: App) -> Router {
         )
         .merge(crate::ops_routes::router())
         .merge(crate::writes::router())
+        .merge(crate::enrollment_writes::router())
+        .merge(crate::private_request_writes::router())
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(middleware::from_fn(http::request_log))
