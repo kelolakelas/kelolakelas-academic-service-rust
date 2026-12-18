@@ -41,6 +41,17 @@ pub enum Error {
     Unavailable,
 }
 
+/// Write-client errors retain only the status/code combinations the Go client
+/// treats as permanent; dependency errors never expose a service credential.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WriteError {
+    Missing,
+    Conflict,
+    VoucherRejected,
+    PlatformFeeRejected,
+    Unavailable,
+}
+
 #[derive(Deserialize)]
 struct RawInvoice {
     id: Uuid,
@@ -70,6 +81,69 @@ impl Billing {
             credential: credential.to_owned(),
             client: Client::builder(TokioExecutor::new()).build_http(),
         }
+    }
+
+    /// Checkout and cancellation use Go billing's 40-second request budget;
+    /// keep the shorter, independent 5-second chat projection lookup below.
+    pub async fn call(
+        &self,
+        path: &str,
+        body: &Value,
+        key: Option<&str>,
+    ) -> Result<Value, WriteError> {
+        let run = async {
+            if self.credential.trim().is_empty() {
+                return Err(WriteError::Unavailable);
+            }
+            let mut builder = axum::http::Request::post(format!("{}{path}", self.url))
+                .header("content-type", "application/json")
+                .header("x-internal-service-credential", &self.credential);
+            if let Some(key) = key.filter(|k| !k.is_empty()) {
+                builder = builder.header("idempotency-key", key);
+            }
+            let request = builder
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(body).map_err(|_| WriteError::Unavailable)?,
+                )))
+                .map_err(|_| WriteError::Unavailable)?;
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|_| WriteError::Unavailable)?;
+            let status = response.status().as_u16();
+            if status == 404 {
+                return Err(WriteError::Missing);
+            }
+            if status == 409 {
+                return Err(WriteError::Conflict);
+            }
+            let bytes = Limited::new(response.into_body(), 1 << 20)
+                .collect()
+                .await
+                .map_err(|_| WriteError::Unavailable)?
+                .to_bytes();
+            let envelope: Value =
+                serde_json::from_slice(&bytes).map_err(|_| WriteError::Unavailable)?;
+            if status == 422 {
+                return Err(match envelope.get("code").and_then(Value::as_str) {
+                    Some("voucher_rejected") => WriteError::VoucherRejected,
+                    Some("platform_fee_exceeds_gross") => WriteError::PlatformFeeRejected,
+                    _ => WriteError::Unavailable,
+                });
+            }
+            if !(200..300).contains(&status) {
+                return Err(WriteError::Unavailable);
+            }
+            envelope
+                .get("data")
+                .filter(|data| !data.is_null())
+                .cloned()
+                .ok_or(WriteError::Unavailable)
+        };
+        tokio::time::timeout(Duration::from_secs(40), run)
+            .await
+            .map_err(|_| WriteError::Unavailable)?
     }
 
     pub async fn invoice(&self, scope: &InvoiceScope) -> Result<Invoice, Error> {

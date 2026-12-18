@@ -23,6 +23,7 @@ pub struct RequestId(pub String);
 #[derive(Clone, Debug, Default)]
 pub struct Actor {
     pub user_id: String,
+    pub email: String,
     pub tenant_id: String,
     pub role_id: String,
     pub member_id: String,
@@ -146,6 +147,7 @@ fn log_line(level: &str, fields: &Value) {
 #[serde(default)]
 struct Claims {
     user_id: String,
+    email: String,
     tenant_id: String,
     role_id: String,
     member_id: String,
@@ -193,6 +195,7 @@ fn parse_token(token: &str, secret: &[u8]) -> Option<Actor> {
     }
     Some(Actor {
         user_id: claims.user_id,
+        email: claims.email.trim().to_owned(),
         tenant_id: claims.tenant_id,
         role_id: claims.role_id,
         member_id: claims.member_id,

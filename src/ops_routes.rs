@@ -1034,7 +1034,7 @@ pub async fn schedule_request(
 }
 
 /// `InternalServiceAuth`: constant-time comparison of SHA-256 digests.
-fn internal_auth(app: &App, headers: &HeaderMap) -> Option<Response> {
+pub(crate) fn internal_auth(app: &App, headers: &HeaderMap) -> Option<Response> {
     let provided = headers
         .get("x-internal-service-credential")
         .map(|value| value.as_bytes())
@@ -1550,16 +1550,23 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["status"], "healthy");
 
-        // KEL-262 owns the category/class/schedule/student writes and KEL-264 the
-        // attendance/report/session writes; everything else stays absent.
+        // Enrollment writes are mounted, but unrelated routes (including the
+        // deferred outbox requeue operation) remain absent.
         use axum::http::Method;
+        let (status, _, _) = request(
+            Method::POST,
+            "/api/v1/schedule-requests/6ba7b810-9dad-11d1-80b4-00c04fd430c8/approve",
+            Some(CREDENTIAL),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
         for (method, path) in [
-            (
-                Method::POST,
-                "/api/v1/schedule-requests/6ba7b810-9dad-11d1-80b4-00c04fd430c8/approve",
-            ),
             (Method::POST, "/api/v1/enrollments"),
             (Method::POST, INTERNAL[1]),
+            (
+                Method::POST,
+                "/internal/private-request-chat/deliveries/6ba7b810-9dad-11d1-80b4-00c04fd430c8/requeue",
+            ),
         ] {
             let (status, _, body) = request(method, path, Some(CREDENTIAL)).await;
             assert_eq!(

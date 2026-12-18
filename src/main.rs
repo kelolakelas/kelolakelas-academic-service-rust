@@ -1,10 +1,12 @@
 mod catalog_store;
 mod config_store;
+mod enrollment_writes;
 mod gojson;
 mod http;
 mod ops_billing;
 mod ops_routes;
 mod ops_store;
+mod private_request_writes;
 mod query;
 mod routes;
 mod rpc;
