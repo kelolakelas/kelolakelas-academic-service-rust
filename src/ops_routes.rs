@@ -1112,6 +1112,29 @@ pub async fn chat_deliveries(
     }
 }
 
+pub async fn chat_requeue(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = internal_auth(&app, &headers) {
+        return response;
+    }
+    let Some(id) = non_nil(&id) else {
+        return plain_error(400, json!({"status":"error","message":"Invalid event ID"}));
+    };
+    match crate::outbox_workers::requeue(&app.writer, id).await {
+        Ok(true) => json_response(
+            StatusCode::OK,
+            json!({"status":"success","data":{"event_id":id}}),
+        ),
+        _ => plain_error(
+            404,
+            json!({"status":"error","message":"Failed event not found"}),
+        ),
+    }
+}
+
 fn raw_has(params: &Params, key: &str) -> bool {
     params.contains(key)
 }
@@ -1379,6 +1402,10 @@ pub fn router() -> Router<App> {
             on(MethodFilter::GET, chat_deliveries),
         )
         .route(
+            "/internal/private-request-chat/deliveries/{id}/requeue",
+            on(MethodFilter::POST, chat_requeue),
+        )
+        .route(
             "/internal/chat-context/schedule-requests/{id}",
             on(MethodFilter::GET, chat_context).layer(Extension(ContextKind::ScheduleRequest)),
         )
@@ -1550,8 +1577,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["status"], "healthy");
 
-        // Enrollment writes are mounted, but unrelated routes (including the
-        // deferred outbox requeue operation) remain absent.
+        // Enrollment and internal outbox writes are mounted; unrelated routes remain absent.
         use axum::http::Method;
         let (status, _, _) = request(
             Method::POST,
@@ -1563,10 +1589,6 @@ mod tests {
         for (method, path) in [
             (Method::POST, "/api/v1/enrollments"),
             (Method::POST, INTERNAL[1]),
-            (
-                Method::POST,
-                "/internal/private-request-chat/deliveries/6ba7b810-9dad-11d1-80b4-00c04fd430c8/requeue",
-            ),
         ] {
             let (status, _, body) = request(method, path, Some(CREDENTIAL)).await;
             assert_eq!(
@@ -1575,6 +1597,30 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn requeue_requires_internal_credential_and_valid_non_nil_id() {
+        use axum::http::Method;
+        for id in ["invalid", "00000000-0000-0000-0000-000000000000"] {
+            let path = format!("/internal/private-request-chat/deliveries/{id}/requeue");
+            for credential in [None, Some("wrong")] {
+                assert_eq!(
+                    request(Method::POST, &path, credential).await.0,
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+            let (status, _, body) = request(Method::POST, &path, Some(CREDENTIAL)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body, json!({"status":"error","message":"Invalid event ID"}));
+        }
+        let path = "/internal/private-request-chat/deliveries/6ba7b810-9dad-11d1-80b4-00c04fd430c8/requeue";
+        let (status, _, body) = request(Method::POST, path, Some(CREDENTIAL)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body,
+            json!({"status":"error","message":"Failed event not found"})
+        );
     }
 
     #[tokio::test]
