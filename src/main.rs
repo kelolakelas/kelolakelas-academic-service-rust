@@ -6,12 +6,15 @@ mod http;
 mod ops_billing;
 mod ops_routes;
 mod ops_store;
+mod outbox_workers;
 mod private_request_writes;
 mod query;
 mod routes;
 mod rpc;
 mod schedule_writes;
+mod session_workers;
 mod session_writes;
+mod workers;
 mod writes;
 
 use std::{env, future::IntoFuture, process::ExitCode, sync::Arc, time::Duration};
@@ -138,6 +141,8 @@ async fn run() -> Result<(), String> {
     let internal_credential = env_value("INTERNAL_SERVICE_CREDENTIAL")
         .filter(|value| !value.trim().is_empty())
         .ok_or("INTERNAL_SERVICE_CREDENTIAL is required")?;
+    let internal_credential = internal_credential.trim().to_owned();
+    let worker_config = workers::Config::load(&internal_credential)?;
     // Go `strings.TrimRight(cfg.BillingServiceURL, "/")`; unset means every invoice
     // lookup fails closed as unavailable, matching a Go client with an empty base URL.
     let billing_url = env_value("BILLING_SERVICE_URL").unwrap_or_default();
@@ -195,6 +200,7 @@ async fn run() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .map_err(|err| err.to_string())?;
+    let mut worker_tasks = worker_config.start(app.writer.clone());
     let (stop, drain) = oneshot::channel();
     let service = axum::serve(listener, router(app))
         .with_graceful_shutdown(async {
@@ -208,7 +214,10 @@ async fn run() -> Result<(), String> {
         _ = term.recv() => {},
         _ = interrupt.recv() => {},
     }
+    worker_tasks.abort_all();
     let _ = stop.send(());
+    // Wait for cancelled worker futures to release their DB transactions.
+    while worker_tasks.join_next().await.is_some() {}
     log_info(&json!({"msg": "Shutdown signal received, draining HTTP"}));
     match tokio::time::timeout(shutdown_timeout, service).await {
         Ok(result) => result.map_err(|err| err.to_string()),

@@ -15,7 +15,7 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "uuid", "time", "json"] }
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
 time = { version = "0.3", features = ["formatting", "macros"] }
 prost = "0.14"
 prost-types = "0.14"
@@ -28,6 +28,9 @@ url = "2"
 getrandom = "0.4"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+mailparse = "0.16"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

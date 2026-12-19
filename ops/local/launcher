@@ -33,6 +33,9 @@ case "$5" in
     264)
         printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-264","binary":"academic-server","contracts":["gateway.http.post.d72518e44d146cec","gateway.http.patch.7f76d514070dc8b7","gateway.http.post.af647ccc5d578262","gateway.http.patch.dbddeb49c6f4c6c0","gateway.http.delete.dbddeb49c6f4c6c0","gateway.http.delete.f8777e9498111d60","gateway.http.post.996131e8f7954191","gateway.http.post.65c3c3e487893f36","gateway.http.patch.ec8231e4860d87fd","gateway.http.patch.cde3c14e0ef9a80f","academic.direct.attendance.by-session","academic.direct.attendance.bulk"]}'
         ;;
+    267)
+        printf '%s\n' '{"version":"kel.leaf-inputs/v1","issue":"KEL-267","binary":"academic-server","contracts":["academic.worker.session-generation","academic.worker.session-reminder","academic.worker.parent-notification","academic.worker.private-request-chat","academic.internal.private-request-chat.requeue"]}'
+        ;;
     *)
         unsupported
         ;;
