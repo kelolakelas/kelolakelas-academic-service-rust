@@ -14,7 +14,7 @@ axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "uuid", "time", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "uuid", "time", "json", "tls-rustls-ring-native-roots"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 time = { version = "0.3", features = ["formatting", "macros"] }
 prost = "0.14"

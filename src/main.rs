@@ -131,6 +131,21 @@ fn database_options() -> Result<PgConnectOptions, String> {
     Ok(base_database_options()?.options([("default_transaction_read_only", "on")]))
 }
 
+fn parse_max_connections(
+    raw: Option<&str>,
+    default: u32,
+    err: &'static str,
+) -> Result<u32, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(default),
+        Some(value) => value
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| err.into()),
+    }
+}
+
 async fn run() -> Result<(), String> {
     if env::args_os().len() != 1 {
         return Err("academic-server accepts configuration by environment only".into());
@@ -163,8 +178,18 @@ async fn run() -> Result<(), String> {
     );
     let policy_ttl = seconds("CATALOG_POLICY_CACHE_TTL_SECONDS", 15)?;
     let shutdown_timeout = seconds("SERVER_SHUTDOWN_TIMEOUT_SECONDS", 45)?;
+    let db_max_connections = parse_max_connections(
+        env_value("DB_MAX_CONNECTIONS").as_deref(),
+        100,
+        "invalid DB_MAX_CONNECTIONS",
+    )?;
+    let db_writer_max_connections = parse_max_connections(
+        env_value("DB_WRITER_MAX_CONNECTIONS").as_deref(),
+        25,
+        "invalid DB_WRITER_MAX_CONNECTIONS",
+    )?;
     let db = PgPoolOptions::new()
-        .max_connections(100)
+        .max_connections(db_max_connections)
         .acquire_timeout(Duration::from_secs(5))
         .max_lifetime(Duration::from_secs(3600))
         .connect_with(database_options()?)
@@ -172,7 +197,7 @@ async fn run() -> Result<(), String> {
         .map_err(|_| "failed to connect to academic database")?;
     // KEL-262 writes: a separate small pool without the read-only default.
     let writer = PgPoolOptions::new()
-        .max_connections(25)
+        .max_connections(db_writer_max_connections)
         .acquire_timeout(Duration::from_secs(5))
         .max_lifetime(Duration::from_secs(3600))
         .connect_lazy_with(base_database_options()?);
@@ -233,5 +258,29 @@ async fn main() -> ExitCode {
             log_error(&json!({"msg": "academic server stopped", "error": error}));
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_max_connections;
+
+    #[test]
+    fn max_connections_parsing() {
+        assert_eq!(
+            parse_max_connections(None, 100, "invalid DB_MAX_CONNECTIONS").unwrap(),
+            100
+        );
+        assert_eq!(
+            parse_max_connections(Some(""), 25, "invalid DB_WRITER_MAX_CONNECTIONS").unwrap(),
+            25
+        );
+        assert_eq!(
+            parse_max_connections(Some("8"), 100, "invalid DB_MAX_CONNECTIONS").unwrap(),
+            8
+        );
+        assert!(parse_max_connections(Some("0"), 100, "invalid DB_MAX_CONNECTIONS").is_err());
+        assert!(parse_max_connections(Some("-1"), 100, "invalid DB_MAX_CONNECTIONS").is_err());
+        assert!(parse_max_connections(Some("abc"), 100, "invalid DB_MAX_CONNECTIONS").is_err());
     }
 }
