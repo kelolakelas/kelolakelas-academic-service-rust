@@ -318,6 +318,7 @@ struct Enrollment {
     checkout_url: Option<String>,
     payment_status: Option<String>,
     gross: i64,
+    instructions: crate::ops_billing::PaymentInstructions,
 }
 
 // All SQL fragments are static; only parameters carry caller values.
@@ -341,6 +342,7 @@ impl Enrollment {
             checkout_url: row.get("checkout_session_url"),
             payment_status: row.get("payment_status"),
             gross: row.get("gross_amount"),
+            instructions: Default::default(),
         }
     }
 
@@ -355,7 +357,9 @@ impl Enrollment {
     fn response(&self, mode: CheckoutMode) -> Value {
         let enrollment = self.enrollment_response();
         if mode.is_public() {
-            json!({"enrollment": enrollment, "payment": {"transaction_id":self.payment_id.unwrap_or_default(), "checkout_session_url":self.checkout_url.as_deref().unwrap_or_default(), "gross_amount":self.gross, "status":self.payment_status.as_deref().unwrap_or_default()}})
+            let mut payment = json!({"transaction_id":self.payment_id.unwrap_or_default(), "checkout_session_url":self.checkout_url.as_deref().unwrap_or_default(), "gross_amount":self.gross, "status":self.payment_status.as_deref().unwrap_or_default()});
+            self.instructions.apply_to(&mut payment);
+            json!({"enrollment": enrollment, "payment": payment})
         } else {
             enrollment
         }
@@ -649,12 +653,13 @@ async fn invoice(
     } else {
         enrollment.gross
     };
+    let instructions = crate::ops_billing::PaymentInstructions::from_value(&data);
     // Invoice creation can race the paid/failed callback. Never replace a
     // lifecycle transition with the original pending snapshot. Same-key retries
     // may have completed this write already; keep their first stored result.
     let mut tx = app.writer.begin().await?;
     let current = lock_enrollment(&mut tx, enrollment.id, None).await?;
-    let saved = if current.payment_id.is_some() {
+    let mut saved = if current.payment_id.is_some() {
         current
     } else {
         let sql = concat!(
@@ -672,7 +677,32 @@ async fn invoice(
         )
     };
     tx.commit().await?;
+    saved.instructions = instructions;
     Ok(saved)
+}
+
+async fn attach_replay_instructions(
+    app: &App,
+    enrollment: &mut Enrollment,
+    mode: CheckoutMode,
+    parent: Uuid,
+) {
+    if mode.is_public()
+        && enrollment.status == "pending"
+        && enrollment.payment_status.as_deref().unwrap_or("pending") == "pending"
+        && let Some(transaction_id) = enrollment.payment_id
+    {
+        let scope = crate::ops_billing::InvoiceScope {
+            transaction_id,
+            enrollment_id: enrollment.id,
+            tenant_id: enrollment.tenant,
+            parent_id: parent,
+            student_id: enrollment.student,
+        };
+        if let Some(instructions) = app.billing.instructions(&scope).await {
+            enrollment.instructions = instructions;
+        }
+    }
 }
 
 async fn checkout(
@@ -708,6 +738,8 @@ async fn checkout(
         }
         existing.check_rejected()?;
         if !mode.is_public() || existing.payment_id.is_some() {
+            let mut existing = existing;
+            attach_replay_instructions(app, &mut existing, mode, parent).await;
             return Ok(existing.response(mode));
         }
         let owner = student_parent(&mut db, req.student)
@@ -725,6 +757,8 @@ async fn checkout(
             .ok_or(Failure::Internal)?;
         current.check_replay(req)?;
         if current.payment_id.is_some() {
+            let mut current = current;
+            attach_replay_instructions(app, &mut current, mode, parent).await;
             return Ok(current.response(mode));
         }
         drop(db);

@@ -35,6 +35,49 @@ pub struct Invoice {
     pub expires_at: Option<(OffsetDateTime, String)>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaymentInstructions {
+    pub payment_method: Option<String>,
+    pub va_number: Option<String>,
+    pub qr_string: Option<String>,
+    pub app_url: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+impl PaymentInstructions {
+    pub fn from_value(data: &Value) -> Self {
+        let field = |key: &str| {
+            data.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Self {
+            payment_method: field("payment_method"),
+            va_number: field("va_number"),
+            qr_string: field("qr_string"),
+            app_url: field("app_url"),
+            expires_at: field("expires_at"),
+        }
+    }
+
+    pub fn apply_to(&self, payment: &mut Value) {
+        if let Some(obj) = payment.as_object_mut() {
+            for (key, value) in [
+                ("payment_method", &self.payment_method),
+                ("va_number", &self.va_number),
+                ("qr_string", &self.qr_string),
+                ("app_url", &self.app_url),
+                ("expires_at", &self.expires_at),
+            ] {
+                if let Some(value) = value.as_deref().filter(|s| !s.is_empty()) {
+                    obj.insert(key.to_owned(), Value::String(value.to_owned()));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Missing,
@@ -146,6 +189,38 @@ impl Billing {
             .map_err(|_| WriteError::Unavailable)?
     }
 
+    pub async fn instructions(&self, scope: &InvoiceScope) -> Option<PaymentInstructions> {
+        if self.credential.trim().is_empty() {
+            return None;
+        }
+        let body = serde_json::to_vec(scope).ok()?;
+        let request = axum::http::Request::post(format!(
+            "{}/internal/billing/transactions/instructions",
+            self.url
+        ))
+        .header("content-type", "application/json")
+        .header("x-internal-service-credential", &self.credential)
+        .body(Full::new(Bytes::from(body)))
+        .ok()?;
+        let response = tokio::time::timeout(Duration::from_secs(3), self.client.request(request))
+            .await
+            .ok()?
+            .ok()?;
+        if response.status().as_u16() != 200 {
+            return None;
+        }
+        let bytes = Limited::new(response.into_body(), MAX_BODY)
+            .collect()
+            .await
+            .ok()?
+            .to_bytes();
+        let envelope: Value = serde_json::from_slice(&bytes).ok()?;
+        if envelope.get("status").and_then(Value::as_str) != Some("success") {
+            return None;
+        }
+        envelope.get("data").map(PaymentInstructions::from_value)
+    }
+
     pub async fn invoice(&self, scope: &InvoiceScope) -> Result<Invoice, Error> {
         if self.credential.trim().is_empty() {
             return Err(Error::Unavailable);
@@ -243,5 +318,30 @@ mod tests {
         assert_eq!(go_rfc3339_nano(at), "2099-01-01T16:59:59.12Z");
         let at = OffsetDateTime::parse("2099-01-01T23:59:59+07:00", &Rfc3339).unwrap();
         assert_eq!(go_rfc3339_nano(at), "2099-01-01T23:59:59+07:00");
+    }
+
+    #[test]
+    fn payment_instructions_extract_and_apply_additively() {
+        let raw = serde_json::json!({
+            "payment_method": "SP",
+            "va_number": "",
+            "qr_string": "000201010212",
+            "app_url": "https://app.example.test/qris",
+            "expires_at": "2026-12-31T00:00:00Z"
+        });
+        let instructions = PaymentInstructions::from_value(&raw);
+        let mut payment = serde_json::json!({
+            "transaction_id": "11111111-1111-4111-8111-111111111111",
+            "checkout_session_url": "https://pay.example.test",
+            "gross_amount": 100000,
+            "status": "pending"
+        });
+        instructions.apply_to(&mut payment);
+        assert_eq!(payment["payment_method"], "SP");
+        assert!(payment.get("va_number").is_none());
+        assert_eq!(payment["qr_string"], "000201010212");
+        assert_eq!(payment["app_url"], "https://app.example.test/qris");
+        assert_eq!(payment["expires_at"], "2026-12-31T00:00:00Z");
+        assert_eq!(payment["gross_amount"], 100000);
     }
 }

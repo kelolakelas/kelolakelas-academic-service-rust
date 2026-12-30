@@ -431,12 +431,21 @@ impl Enrollment {
     }
 
     pub(super) fn response(&self) -> Value {
+        self.response_with(&crate::ops_billing::PaymentInstructions::default())
+    }
+
+    pub(super) fn response_with(
+        &self,
+        instructions: &crate::ops_billing::PaymentInstructions,
+    ) -> Value {
         let mut enrollment = json!({"id":self.id,"tenant_id":self.tenant,"student_id":self.student,"class_id":self.class,
             "status":self.status,"joined_at":go_stamp(self.joined),"updated_at":go_stamp(self.updated),"billing_cycle":self.billing_cycle});
         if let Some(schedule) = self.schedule {
             enrollment["schedule_id"] = json!(schedule);
         }
-        json!({"enrollment":enrollment,"payment":{"transaction_id":self.transaction.unwrap_or_default(),"checkout_session_url":self.checkout.as_deref().unwrap_or_default(),"gross_amount":self.gross,"status":self.payment_status}})
+        let mut payment = json!({"transaction_id":self.transaction.unwrap_or_default(),"checkout_session_url":self.checkout.as_deref().unwrap_or_default(),"gross_amount":self.gross,"status":self.payment_status});
+        instructions.apply_to(&mut payment);
+        json!({"enrollment":enrollment,"payment":payment})
     }
 
     pub(super) fn fee_rejected(&self) -> bool {

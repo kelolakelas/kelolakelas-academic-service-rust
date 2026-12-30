@@ -864,6 +864,7 @@ async fn purchase(
         .and_then(Value::as_str)
         .filter(|url| payment_link::valid_checkout(url, false))
         .ok_or(Error::Internal)?;
+    let instructions = crate::ops_billing::PaymentInstructions::from_value(&data);
     if !store::save_payment(&app.writer, enrollment.id, transaction, checkout).await? {
         let mut conn = app.writer.acquire().await?;
         let current = store::enrollment(&mut conn, req.parent, &key)
@@ -873,11 +874,11 @@ async fn purchase(
         {
             return Err(Error::Internal);
         }
-        return Ok(current.response());
+        return Ok(current.response_with(&instructions));
     }
     enrollment.transaction = Some(transaction);
     enrollment.checkout = Some(checkout.into());
-    Ok(enrollment.response())
+    Ok(enrollment.response_with(&instructions))
 }
 
 #[cfg(test)]
