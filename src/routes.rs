@@ -41,11 +41,13 @@ pub struct App {
     pub policy: TenantRpc,
     pub tenants: TenantRpc,
     pub jwt: Arc<str>,
+    pub jwt_previous: Option<Arc<str>>,
     pub snapshot_ttl: Duration,
     pub policy_ttl: Duration,
     pub ready_timeout: Duration,
     pub gate: Arc<Mutex<Gate>>,
     pub internal_credential: Arc<str>,
+    pub internal_credential_previous: Option<Arc<str>>,
     pub billing: crate::ops_billing::Billing,
 }
 
@@ -273,7 +275,7 @@ async fn list(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let actor = match http::authenticate(&headers, &app.jwt) {
+    let actor = match http::authenticate_any(&headers, &app.jwt, app.jwt_previous.as_deref()) {
         Ok(actor) => actor,
         Err(response) => return response,
     };
@@ -317,7 +319,7 @@ async fn saved_config(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let actor = match http::authenticate(&headers, &app.jwt) {
+    let actor = match http::authenticate_any(&headers, &app.jwt, app.jwt_previous.as_deref()) {
         Ok(actor) => actor,
         Err(response) => return response,
     };

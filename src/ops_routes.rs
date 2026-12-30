@@ -195,7 +195,7 @@ pub(crate) async fn guard(
     request: &RequestId,
     guard: Guard,
 ) -> Result<Actor, Response> {
-    let actor = http::authenticate(headers, &app.jwt)?;
+    let actor = http::authenticate_any(headers, &app.jwt, app.jwt_previous.as_deref())?;
     match permission(app, &actor, request, guard).await {
         Some(response) => Err(response),
         None => Ok(actor),
@@ -1033,21 +1033,32 @@ pub async fn schedule_request(
     }
 }
 
+fn digest_eq(expected: &str, provided: &[u8]) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let expected = ring::digest::digest(&ring::digest::SHA256, expected.as_bytes());
+    let provided = ring::digest::digest(&ring::digest::SHA256, provided);
+    expected
+        .as_ref()
+        .iter()
+        .zip(provided.as_ref())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
 /// `InternalServiceAuth`: constant-time comparison of SHA-256 digests.
 pub(crate) fn internal_auth(app: &App, headers: &HeaderMap) -> Option<Response> {
     let provided = headers
         .get("x-internal-service-credential")
         .map(|value| value.as_bytes())
         .unwrap_or_default();
-    let expected = ring::digest::digest(&ring::digest::SHA256, app.internal_credential.as_bytes());
-    let provided = ring::digest::digest(&ring::digest::SHA256, provided);
-    let equal = expected
-        .as_ref()
-        .iter()
-        .zip(provided.as_ref())
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0;
-    if app.internal_credential.is_empty() || !equal {
+    let ok = digest_eq(&app.internal_credential, provided)
+        || app
+            .internal_credential_previous
+            .as_deref()
+            .is_some_and(|prev| digest_eq(prev, provided));
+    if !ok {
         return Some(err(401, "Invalid internal service credential"));
     }
     None
@@ -1524,11 +1535,13 @@ mod tests {
             policy: rpc(),
             tenants: rpc(),
             jwt: std::sync::Arc::from("s"),
+            jwt_previous: None,
             snapshot_ttl: std::time::Duration::from_secs(1),
             policy_ttl: std::time::Duration::from_secs(1),
             ready_timeout: std::time::Duration::from_secs(1),
             gate: Default::default(),
             internal_credential: std::sync::Arc::from(CREDENTIAL),
+            internal_credential_previous: None,
             billing: ops_billing::Billing::new("http://127.0.0.1:1", CREDENTIAL),
         }
     }
@@ -1597,6 +1610,23 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn internal_auth_accepts_previous_credential_during_rotation() {
+        let mut fixture = app();
+        fixture.internal_credential_previous = Some(std::sync::Arc::from("old-internal-cred"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-internal-service-credential",
+            HeaderValue::from_static("old-internal-cred"),
+        );
+        assert!(internal_auth(&fixture, &headers).is_none());
+        headers.insert(
+            "x-internal-service-credential",
+            HeaderValue::from_static("bad-internal-cred"),
+        );
+        assert!(internal_auth(&fixture, &headers).is_some());
     }
 
     #[tokio::test]
