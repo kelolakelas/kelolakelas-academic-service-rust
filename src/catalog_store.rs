@@ -150,3 +150,42 @@ pub async fn reviews(db: &PgPool, id: Uuid, page: &Page<'_>) -> sqlx::Result<Val
         .bind(id).bind(page.size).bind(page.offset()).fetch_all(db).await?;
     Ok(page.result(items.into_iter().map(|item| item.0).collect(), total))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_preserves_optional_location_and_address_fields() {
+        let out = overlay(
+            [
+                TenantPublicInfo {
+                    tenant_id: "t1".into(),
+                    name: "Bimbel A".into(),
+                    address_formatted: "Jl. Merdeka".into(),
+                    latitude: -6.2,
+                    longitude: 106.8,
+                    has_location: true,
+                    is_active: true,
+                },
+                TenantPublicInfo {
+                    tenant_id: "t2".into(),
+                    name: "Bimbel B".into(),
+                    address_formatted: String::new(),
+                    latitude: 0.0,
+                    longitude: 0.0,
+                    has_location: false,
+                    is_active: false,
+                },
+            ]
+            .into_iter(),
+        );
+        let arr = out.as_array().unwrap();
+        assert_eq!(arr[0]["address"], "Jl. Merdeka");
+        assert_eq!(arr[0]["latitude"], -6.2);
+        assert_eq!(arr[0]["is_active"], true);
+        assert!(arr[1]["address"].is_null());
+        assert!(arr[1]["latitude"].is_null());
+        assert_eq!(arr[1]["is_active"], false);
+    }
+}
