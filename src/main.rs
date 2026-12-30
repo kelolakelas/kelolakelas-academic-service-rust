@@ -153,10 +153,16 @@ async fn run() -> Result<(), String> {
     let jwt = env_value("JWT_SECRET")
         .filter(|value| !value.trim().is_empty())
         .ok_or("JWT_SECRET is required")?;
+    let jwt_previous = env_value("JWT_SECRET_PREVIOUS")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
     let internal_credential = env_value("INTERNAL_SERVICE_CREDENTIAL")
         .filter(|value| !value.trim().is_empty())
         .ok_or("INTERNAL_SERVICE_CREDENTIAL is required")?;
     let internal_credential = internal_credential.trim().to_owned();
+    let internal_credential_previous = env_value("INTERNAL_SERVICE_CREDENTIAL_PREVIOUS")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
     let worker_config = workers::Config::load(&internal_credential)?;
     // Go `strings.TrimRight(cfg.BillingServiceURL, "/")`; unset means every invoice
     // lookup fails closed as unavailable, matching a Go client with an empty base URL.
@@ -211,12 +217,14 @@ async fn run() -> Result<(), String> {
         policy: TenantRpc::new(channel.clone(), policy_timeout),
         tenants: TenantRpc::new(channel, tenant_timeout),
         jwt: Arc::from(jwt),
+        jwt_previous: jwt_previous.map(Arc::from),
         snapshot_ttl,
         policy_ttl,
         ready_timeout: policy_timeout.min(Duration::from_secs(1)),
         gate: Arc::new(Mutex::default()),
         billing: ops_billing::Billing::new(&billing_url, &internal_credential),
         internal_credential: Arc::from(internal_credential),
+        internal_credential_previous: internal_credential_previous.map(Arc::from),
     };
     let listener = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
         .await

@@ -183,7 +183,7 @@ impl CheckoutMode {
 }
 
 fn parent(app: &App, headers: &HeaderMap) -> Result<Actor, Response> {
-    let actor = http::authenticate(headers, &app.jwt)?;
+    let actor = http::authenticate_any(headers, &app.jwt, app.jwt_previous.as_deref())?;
     if !actor.is_parent || go_uuid(&actor.user_id).is_none() {
         return Err(fail(403, PARENT_REQUIRED));
     }

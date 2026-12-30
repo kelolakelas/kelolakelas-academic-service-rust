@@ -203,7 +203,11 @@ fn parse_token(token: &str, secret: &[u8]) -> Option<Actor> {
     })
 }
 
-pub fn authenticate(headers: &HeaderMap, secret: &str) -> Result<Actor, Response> {
+pub fn authenticate_any(
+    headers: &HeaderMap,
+    secret: &str,
+    previous_secret: Option<&str>,
+) -> Result<Actor, Response> {
     let raw = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -223,6 +227,11 @@ pub fn authenticate(headers: &HeaderMap, secret: &str) -> Result<Actor, Response
         ));
     }
     parse_token(token, secret.as_bytes())
+        .or_else(|| {
+            previous_secret
+                .filter(|prev| !prev.is_empty() && *prev != secret)
+                .and_then(|prev| parse_token(token, prev.as_bytes()))
+        })
         .ok_or_else(|| error_response(StatusCode::UNAUTHORIZED, "Invalid or expired token"))
 }
 
@@ -253,6 +262,15 @@ mod tests {
         let token = sign(claims.clone(), "s", "HS256");
         assert_eq!(parse_token(&token, b"s").unwrap().tenant_id, "t");
         assert!(parse_token(&token, b"other").is_none());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert!(authenticate_any(&headers, "new", Some("s")).is_ok());
+        assert!(authenticate_any(&headers, "new", Some("wrong")).is_err());
+        assert!(authenticate_any(&headers, "new", None).is_err());
         assert!(parse_token(&sign(claims, "s", "HS512"), b"s").is_some());
         let none = format!(
             "{}.{}.",

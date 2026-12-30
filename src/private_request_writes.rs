@@ -453,7 +453,7 @@ async fn create(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let actor = match http::authenticate(&headers, &app.jwt) {
+    let actor = match http::authenticate_any(&headers, &app.jwt, app.jwt_previous.as_deref()) {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -544,7 +544,7 @@ async fn accept_recommendation(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let actor = match http::authenticate(&headers, &app.jwt) {
+    let actor = match http::authenticate_any(&headers, &app.jwt, app.jwt_previous.as_deref()) {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -575,7 +575,7 @@ async fn cancel(State(app): State<App>, Path(id): Path<String>, headers: HeaderM
 }
 
 async fn parent_transition(app: &App, headers: &HeaderMap, id: &str, decline: bool) -> Response {
-    let actor = match http::authenticate(headers, &app.jwt) {
+    let actor = match http::authenticate_any(headers, &app.jwt, app.jwt_previous.as_deref()) {
         Ok(a) => a,
         Err(r) => return r,
     };
