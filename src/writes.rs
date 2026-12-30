@@ -1612,3 +1612,22 @@ pub fn router() -> axum::Router<App> {
         .merge(crate::schedule_writes::router())
         .merge(crate::session_writes::router())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_conversions_handle_nulls_and_descriptions() {
+        assert_eq!(opt_text(None), Value::Null);
+        assert_eq!(opt_text(Some("abc")), Value::String("abc".into()));
+        assert_eq!(raw_json(r#"{"a":1}"#), json!({"a": 1}));
+        assert_eq!(raw_json("invalid"), Value::Null);
+
+        let mut map = Map::new();
+        insert_description(&mut map, None);
+        assert!(map.is_empty());
+        insert_description(&mut map, Some(r#" "hello" "#));
+        assert_eq!(map.get("description"), Some(&json!("hello")));
+    }
+}

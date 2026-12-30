@@ -1395,11 +1395,25 @@ mod tests {
         assert!(Flight::claim(id).is_some());
     }
 
-    /// Optional database-backed test against a disposable, migrated Postgres.
+    /// Database-backed test against a disposable, migrated Postgres.
     /// All test rows are inside a transaction and are rolled back.
     #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
     async fn postgres_enrollment_mutations() {
-        let Ok(url) = std::env::var("ENROLLMENT_TEST_DATABASE_URL") else {
+        let url = std::env::var("ENROLLMENT_TEST_DATABASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("TEST_DATABASE_URL")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let Some(url) = url else {
+            if std::env::var("CI_REQUIRE_DB_TESTS").as_deref() == Ok("1") {
+                panic!(
+                    "CI_REQUIRE_DB_TESTS=1 but ENROLLMENT_TEST_DATABASE_URL/TEST_DATABASE_URL is not set"
+                );
+            }
             return;
         };
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
