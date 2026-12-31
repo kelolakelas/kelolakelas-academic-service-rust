@@ -1,5 +1,5 @@
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
@@ -45,38 +45,62 @@ pub struct App {
     pub snapshot_ttl: Duration,
     pub policy_ttl: Duration,
     pub ready_timeout: Duration,
-    pub gate: Arc<Mutex<Gate>>,
+    pub gate: Arc<Gate>,
     pub internal_credential: Arc<str>,
     pub internal_credential_previous: Option<Arc<str>>,
     pub billing: crate::ops_billing::Billing,
 }
 
 #[derive(Default)]
-pub struct Gate {
-    closed_at: Option<Instant>,
+struct PolicyCache {
+    value: Option<(bool, Instant)>,
     last_version: Option<i64>,
+}
+
+#[derive(Default)]
+struct LocationsCache {
+    value: Option<(Value, Instant)>,
+}
+
+#[derive(Default)]
+pub struct Gate {
+    policy: StdMutex<PolicyCache>,
+    policy_refresh: Mutex<()>,
+    locations: StdMutex<LocationsCache>,
+    locations_refresh: Mutex<()>,
 }
 
 impl App {
     async fn open(&self) -> Result<bool, ()> {
-        let mut gate = self.gate.lock().await;
-        let now = Instant::now();
-        if gate
-            .closed_at
-            .is_some_and(|at| now.duration_since(at) < self.policy_ttl)
         {
-            return Ok(false);
+            let cache = self.gate.policy.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((open, at)) = cache.value
+                && at.elapsed() < self.policy_ttl
+            {
+                return Ok(open);
+            }
         }
-        gate.closed_at = None;
+        // Single-flight refresh: only one task calls Identity gRPC while others
+        // wait briefly and reuse the populated result.
+        let _refresh = self.gate.policy_refresh.lock().await;
+        {
+            let cache = self.gate.policy.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((open, at)) = cache.value
+                && at.elapsed() < self.policy_ttl
+            {
+                return Ok(open);
+            }
+        }
         match self.policy.public_catalog_policy(None).await {
             Ok(policy) => {
-                gate.closed_at = (!policy.open).then_some(now);
-                if gate.last_version != Some(policy.applied_version) {
+                let mut cache = self.gate.policy.lock().unwrap_or_else(|e| e.into_inner());
+                cache.value = Some((policy.open, Instant::now()));
+                if cache.last_version != Some(policy.applied_version) {
                     log_info(
                         &json!({"msg": "public catalog policy enforced", "open": policy.open,
                         "applied_version": policy.applied_version, "desired_version": policy.desired_version}),
                     );
-                    gate.last_version = Some(policy.applied_version);
+                    cache.last_version = Some(policy.applied_version);
                 }
                 Ok(policy.open)
             }
@@ -90,14 +114,47 @@ impl App {
     }
 
     async fn locations(&self) -> Value {
+        {
+            let cache = self
+                .gate
+                .locations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((overlay, at)) = &cache.value
+                && at.elapsed() < self.snapshot_ttl
+            {
+                return overlay.clone();
+            }
+        }
+        let _refresh = self.gate.locations_refresh.lock().await;
+        {
+            let cache = self
+                .gate
+                .locations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((overlay, at)) = &cache.value
+                && at.elapsed() < self.snapshot_ttl
+            {
+                return overlay.clone();
+            }
+        }
         match catalog_store::stale_tenants(&self.db, self.snapshot_ttl.as_secs_f64()).await {
             Ok(ids) if !ids.is_empty() => {
                 let requested = ids.iter().map(ToString::to_string).collect::<Vec<_>>();
                 match self.tenants.tenant_public_info(requested, None).await {
                     Ok(response) => {
-                        catalog_store::overlay(response.into_values().filter(|tenant| {
-                            Uuid::parse_str(&tenant.tenant_id).is_ok_and(|id| ids.contains(&id))
-                        }))
+                        let overlay =
+                            catalog_store::overlay(response.into_values().filter(|tenant| {
+                                Uuid::parse_str(&tenant.tenant_id).is_ok_and(|id| ids.contains(&id))
+                            }));
+                        let mut cache = self
+                            .gate
+                            .locations
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        cache.value = Some((overlay.clone(), Instant::now()));
+                        overlay
                     }
                     Err(error) => {
                         log_warn(
@@ -107,7 +164,16 @@ impl App {
                     }
                 }
             }
-            Ok(_) => json!([]),
+            Ok(_) => {
+                let empty = json!([]);
+                let mut cache = self
+                    .gate
+                    .locations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.value = Some((empty.clone(), Instant::now()));
+                empty
+            }
             Err(error) => {
                 internal("catalog snapshot freshness lookup", &error);
                 json!([])

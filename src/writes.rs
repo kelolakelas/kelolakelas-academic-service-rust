@@ -814,6 +814,47 @@ async fn apply_class_update(
     id: Uuid,
     req: ClassUpdate,
 ) -> Result<ClassRow, Failure> {
+    // Validate teacher eligibility concurrently outside the write transaction
+    // so the class FOR UPDATE lock is never held across Identity gRPC calls.
+    if let Some(teachers) = &req.teacher_ids {
+        let mut probe = app.writer.begin().await?;
+        let exists = class_row(&mut probe, id, false).await?;
+        probe.rollback().await?;
+        let Some(class) = exists else {
+            return Err(Failure::Domain(404, "class not found"));
+        };
+        if class.tenant != tenant {
+            return Err(Failure::Domain(404, "class not found"));
+        }
+        if req
+            .class_type
+            .as_ref()
+            .is_some_and(|t| *t != class.class_type)
+        {
+            return Err(Failure::Domain(422, "class type cannot be changed"));
+        }
+        if !slot_limit_ok(&class.class_type, req.private_slot_limit) {
+            return Err(Failure::Domain(422, INVALID_SLOT_LIMIT));
+        }
+        if teachers.is_empty() {
+            return Err(Failure::Domain(400, TUTOR_NOT_ELIGIBLE));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for teacher in teachers {
+            if teacher.is_nil() || !seen.insert(*teacher) {
+                return Err(Failure::Domain(400, TUTOR_NOT_ELIGIBLE));
+            }
+        }
+        match crate::schedule_writes::check_members(app, tenant, teachers).await {
+            Ok(()) => {}
+            Err(crate::schedule_writes::MemberErr::Unavailable) => {
+                return Err(Failure::Domain(503, TUTOR_UNAVAILABLE));
+            }
+            Err(crate::schedule_writes::MemberErr::NotEligible) => {
+                return Err(Failure::Domain(400, TUTOR_NOT_ELIGIBLE));
+            }
+        }
+    }
     let mut tx = app.writer.begin().await?;
     let Some(mut class) = class_row(&mut tx, id, true).await? else {
         return Err(Failure::Domain(404, "class not found"));
@@ -895,24 +936,6 @@ async fn apply_class_update(
         class.price = price;
     }
     if let Some(teachers) = req.teacher_ids {
-        if teachers.is_empty() {
-            return Err(Failure::Domain(400, TUTOR_NOT_ELIGIBLE));
-        }
-        let mut seen = std::collections::HashSet::new();
-        for teacher in &teachers {
-            if teacher.is_nil() || !seen.insert(*teacher) {
-                return Err(Failure::Domain(400, TUTOR_NOT_ELIGIBLE));
-            }
-            match app
-                .permissions
-                .check_active_member(&tenant.to_string(), &teacher.to_string(), None)
-                .await
-            {
-                Err(_) => return Err(Failure::Domain(503, TUTOR_UNAVAILABLE)),
-                Ok(false) => return Err(Failure::Domain(400, TUTOR_NOT_ELIGIBLE)),
-                Ok(true) => {}
-            }
-        }
         sqlx::query(
             "DELETE FROM class_teachers WHERE class_id = $1 AND EXISTS (SELECT 1 FROM classes \
              WHERE id = $2 AND tenant_id = $3 AND deleted_at IS NULL)",

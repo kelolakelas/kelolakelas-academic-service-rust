@@ -4,7 +4,10 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
 RUN --mount=type=cache,id=kel284-academic,target=/usr/local/cargo/registry \
-    cargo build --locked --release --bin academic-server
+    --mount=type=cache,id=kel284-academic-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=kel284-academic-target,target=/build/target,sharing=locked \
+    cargo build --locked --release --bin academic-server \
+    && install -D target/release/academic-server /out/academic-server
 
 FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 USER 65532:65532
@@ -13,13 +16,16 @@ USER 65532:65532
 FROM build AS check-build
 COPY examples/https_check.rs examples/
 RUN --mount=type=cache,id=kel284-academic,target=/usr/local/cargo/registry \
-    cargo build --locked --release --example https_check
+    --mount=type=cache,id=kel284-academic-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=kel284-academic-target,target=/build/target,sharing=locked \
+    cargo build --locked --release --example https_check \
+    && install -D target/release/examples/https_check /out/https_check
 
 FROM runtime AS https-check
-COPY --from=check-build /build/target/release/examples/https_check /https_check
+COPY --from=check-build /out/https_check /https_check
 ENTRYPOINT ["/https_check"]
 
 FROM runtime AS server
-COPY --from=build /build/target/release/academic-server /usr/local/bin/academic-server
+COPY --from=build /out/academic-server /usr/local/bin/academic-server
 EXPOSE 8081
 ENTRYPOINT ["/usr/local/bin/academic-server"]

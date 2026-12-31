@@ -21,10 +21,7 @@ use std::{env, future::IntoFuture, process::ExitCode, sync::Arc, time::Duration}
 
 use serde_json::json;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
-use tokio::{
-    net::TcpListener,
-    sync::{Mutex, oneshot},
-};
+use tokio::{net::TcpListener, sync::oneshot};
 use url::Url;
 
 use crate::{
@@ -221,7 +218,7 @@ async fn run() -> Result<(), String> {
         snapshot_ttl,
         policy_ttl,
         ready_timeout: policy_timeout.min(Duration::from_secs(1)),
-        gate: Arc::new(Mutex::default()),
+        gate: Arc::new(routes::Gate::default()),
         billing: ops_billing::Billing::new(&billing_url, &internal_credential),
         internal_credential: Arc::from(internal_credential),
         internal_credential_previous: internal_credential_previous.map(Arc::from),

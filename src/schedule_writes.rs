@@ -455,6 +455,46 @@ async fn move_future_tutor(
     Ok(())
 }
 
+pub(crate) enum MemberErr {
+    Unavailable,
+    NotEligible,
+}
+
+pub(crate) async fn check_members(app: &App, tenant: Uuid, ids: &[Uuid]) -> Result<(), MemberErr> {
+    let mut seen = HashSet::new();
+    let unique: Vec<Uuid> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+    if unique.is_empty() {
+        return Ok(());
+    }
+    let count = unique.len();
+    let tenant_str = tenant.to_string();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, id) in unique.into_iter().enumerate() {
+        let permissions = app.permissions.clone();
+        let tenant_str = tenant_str.clone();
+        let id_str = id.to_string();
+        set.spawn(async move {
+            let result = permissions
+                .check_active_member(&tenant_str, &id_str, None)
+                .await;
+            (idx, result)
+        });
+    }
+    let mut results: Vec<Option<Result<bool, ()>>> = vec![None; count];
+    while let Some(joined) = set.join_next().await {
+        let (idx, res) = joined.map_err(|_| MemberErr::Unavailable)?;
+        results[idx] = Some(res.map_err(|_| ()));
+    }
+    for slot in results {
+        match slot.unwrap_or(Err(())) {
+            Err(()) => return Err(MemberErr::Unavailable),
+            Ok(false) => return Err(MemberErr::NotEligible),
+            Ok(true) => {}
+        }
+    }
+    Ok(())
+}
+
 async fn member(app: &App, tenant: Uuid, member: Uuid) -> Result<bool, ()> {
     app.permissions
         .check_active_member(&tenant.to_string(), &member.to_string(), None)
@@ -619,11 +659,8 @@ async fn create_schedules_tx(
     if class.tenant != tenant {
         return Err(Failure::Domain(403, "class access forbidden"));
     }
-    let mut tx = app.writer.begin().await?;
-    let now = now_day();
-    let mut schedules = Vec::new();
-    let mut sessions = Vec::new();
-    for item in items {
+    let mut tutors_to_check = Vec::new();
+    for item in &items {
         if class.class_type == "private" && item.capacity != 1 {
             return Err(Failure::Domain(400, PRIVATE_CAPACITY));
         }
@@ -631,12 +668,19 @@ async fn create_schedules_tx(
             return Err(Failure::Domain(400, INVALID_CHANGE));
         }
         if let Some(tutor) = item.tutor {
-            match member(app, tenant, tutor).await {
-                Err(()) => return Err(Failure::Domain(503, TUTOR_UNAVAILABLE)),
-                Ok(false) => return Err(Failure::Domain(400, TUTOR_NOT_ELIGIBLE)),
-                Ok(true) => {}
-            }
+            tutors_to_check.push(tutor);
         }
+    }
+    match check_members(app, tenant, &tutors_to_check).await {
+        Ok(()) => {}
+        Err(MemberErr::Unavailable) => return Err(Failure::Domain(503, TUTOR_UNAVAILABLE)),
+        Err(MemberErr::NotEligible) => return Err(Failure::Domain(400, TUTOR_NOT_ELIGIBLE)),
+    }
+    let mut tx = app.writer.begin().await?;
+    let now = now_day();
+    let mut schedules = Vec::new();
+    let mut sessions = Vec::new();
+    for item in items {
         if clock_before(&item.start, &item.end) != Some(true) {
             internal(
                 "create initial schedules",
@@ -1454,38 +1498,34 @@ pub async fn create_wizard(
 }
 
 async fn wizard_tx(app: &App, tenant: Uuid, key: &str, req: Wizard) -> Result<Value, WizardError> {
-    let mut tx = app.writer.begin().await?;
-    if !key.is_empty() {
+    let hash = if !key.is_empty() {
         let hash = hex(digest(&SHA256, go_marshal(&req).as_bytes()).as_ref());
-        let inserted = sqlx::query(
-            "INSERT INTO class_creation_requests (tenant_id, request_key, payload_hash) \
-             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        // Probe for an existing idempotent result before any gRPC call so
+        // replays succeed even when Identity is unavailable.
+        let existing = sqlx::query(
+            "SELECT payload_hash, response::text AS response FROM class_creation_requests \
+             WHERE tenant_id = $1 AND request_key = $2",
         )
         .bind(tenant)
         .bind(key)
-        .bind(&hash)
-        .execute(&mut *tx)
+        .fetch_optional(&app.writer)
         .await?;
-        if inserted.rows_affected() != 1 {
-            let row = sqlx::query(
-                "SELECT payload_hash, response::text AS response FROM class_creation_requests \
-                 WHERE tenant_id = $1 AND request_key = $2 FOR UPDATE",
-            )
-            .bind(tenant)
-            .bind(key)
-            .fetch_one(&mut *tx)
-            .await?;
+        if let Some(row) = existing {
             if row.get::<String, _>(0) != hash {
                 return Err(WizardError::Status(409, KEY_CONFLICT.into()));
             }
-            let stored: Option<String> = row.get(1);
-            let replay = stored
+            if let Some(replay) = row
+                .get::<Option<String>, _>(1)
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .ok_or(WizardError::Internal)?;
-            tx.commit().await?;
-            return Ok(replay);
+            {
+                return Ok(replay);
+            }
         }
-    }
+        Some(hash)
+    } else {
+        None
+    };
+
     let teachers = req.teachers.clone().unwrap_or_default();
     let mut seen = HashSet::new();
     for id in &teachers {
@@ -1500,11 +1540,46 @@ async fn wizard_tx(app: &App, tenant: Uuid, key: &str, req: Wizard) -> Result<Va
     {
         return Err(WizardError::Status(400, INVALID_CREATION.into()));
     }
-    for id in &teachers {
-        match member(app, tenant, *id).await {
-            Err(()) => return Err(WizardError::Status(503, TUTOR_UNAVAILABLE.into())),
-            Ok(false) => return Err(WizardError::Status(400, TUTOR_NOT_ELIGIBLE.into())),
-            Ok(true) => {}
+    // Validate teacher eligibility concurrently outside the write transaction.
+    match check_members(app, tenant, &teachers).await {
+        Ok(()) => {}
+        Err(MemberErr::Unavailable) => {
+            return Err(WizardError::Status(503, TUTOR_UNAVAILABLE.into()));
+        }
+        Err(MemberErr::NotEligible) => {
+            return Err(WizardError::Status(400, TUTOR_NOT_ELIGIBLE.into()));
+        }
+    }
+
+    let mut tx = app.writer.begin().await?;
+    if let Some(hash) = &hash {
+        let inserted = sqlx::query(
+            "INSERT INTO class_creation_requests (tenant_id, request_key, payload_hash) \
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant)
+        .bind(key)
+        .bind(hash)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            let row = sqlx::query(
+                "SELECT payload_hash, response::text AS response FROM class_creation_requests \
+                 WHERE tenant_id = $1 AND request_key = $2 FOR UPDATE",
+            )
+            .bind(tenant)
+            .bind(key)
+            .fetch_one(&mut *tx)
+            .await?;
+            if row.get::<String, _>(0) != *hash {
+                return Err(WizardError::Status(409, KEY_CONFLICT.into()));
+            }
+            let stored: Option<String> = row.get(1);
+            let replay = stored
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .ok_or(WizardError::Internal)?;
+            tx.commit().await?;
+            return Ok(replay);
         }
     }
     let (category_id, category) = match &req.category {
